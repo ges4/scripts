@@ -24,10 +24,20 @@ param(
   [switch]$AllFiles,
   [switch]$NoExpand,
   [switch]$SkipVirusTotal,
+  [switch]$UseBucketCache,
   [switch]$Refresh
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
+if ($UseBucketCache) {
+  if ($SkipVirusTotal) {
+    throw '-UseBucketCache and -SkipVirusTotal cannot be combined.'
+  }
+  if ($PSBoundParameters.ContainsKey('Mode') -and $Mode -ne 'Basic') {
+    throw 'Bucket cache currently supports -Mode Basic only.'
+  }
+  $Mode = 'Basic'
+}
 if (!$Path.Count -and !$Hash.Count -and !$Url) { throw 'Specify -Path, -Hash or -Url.' }
 if ($Url -and ($Url.Scheme -ne 'https' -or $Url.UserInfo)) { throw 'Only HTTPS URLs without embedded credentials are accepted.' }
 foreach ($h in $Hash) { if ($h -notmatch '^[a-fA-F0-9]{64}$') { throw 'Every -Hash value must be SHA256 (64 hexadecimal characters).' } }
@@ -198,6 +208,149 @@ function Get-VtReport([string]$Digest, [string]$Endpoint) {
   } catch { $row.status='REQUEST_ERROR' }
   return $row
 }
+function Get-BucketReports {
+  # Only explicitly opted-in public hashes leave the local machine.
+  if (!(Get-Command gh -CommandType Application -ErrorAction SilentlyContinue)) {
+    throw 'GitHub CLI (gh) is required for the bucket cache.'
+  }
+  $digests = @($targets.Keys | Sort-Object)
+  if ($digests.Count -gt 100) {
+    throw 'Bucket cache supports at most 100 unique public hashes per run.'
+  }
+  $bucketRepo = 'ges4/bucket'
+  $requestId = 'research-' + [guid]::NewGuid().ToString('N')
+  $runTitle = "vt-get $requestId"
+  $refreshValue = ([bool]$Refresh).ToString().ToLowerInvariant()
+  Write-Host "Dispatching vt-get for $($digests.Count) public SHA256 hashes."
+  & gh workflow run vt-get.yml --repo $bucketRepo --ref main -f "sha256=$($digests -join ',')" -f public_hashes=true -f "request_id=$requestId" -f "max_requests=$MaxRequests" -f "refresh=$refreshValue"
+  if ($LASTEXITCODE -ne 0) { throw 'Bucket workflow dispatch failed.' }
+
+  # Match our unique run name, never assume that the latest run is ours.
+  $runId = $null
+  for ($attempt = 0; $attempt -lt 20; $attempt++) {
+    $raw = & gh run list --repo $bucketRepo --workflow vt-get.yml --branch main --event workflow_dispatch --limit 50 --json databaseId,displayTitle
+    if ($LASTEXITCODE -ne 0) { throw 'Unable to list bucket workflow runs.' }
+    $runs = ($raw -join [char]10) | ConvertFrom-Json
+    $match = @($runs | Where-Object { $_.displayTitle -ceq $runTitle })
+    if ($match.Count -eq 1) {
+      $runId = [string]$match[0].databaseId
+      break
+    }
+    if ($match.Count -gt 1) { throw 'Ambiguous bucket workflow run.' }
+    Start-Sleep -Seconds 3
+  }
+  if (!$runId -or $runId -notmatch '^\d+
+  if ($Url) {
+    $name = [IO.Path]::GetFileName($Url.AbsolutePath)
+    if (!$name -or $name -notmatch '^[A-Za-z0-9._-]+$' -or $name -in @('.','..')) { $name='download.bin' }
+    $download = Join-Path $samples $name
+    Write-Host "Downloading $name (not executing)"
+    $null = Invoke-WebRequest -Uri $Url -OutFile $download -MaximumRedirection 5 -TimeoutSec 600
+    Inspect-Input $download $name
+  }
+  foreach ($p in $Path) {
+    $item = Get-Item -LiteralPath $p -Force
+    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Input is a reparse point.' }
+    if ($item.PSIsContainer) {
+      if ($ExpectedSha256) { throw '-ExpectedSha256 cannot be used with a directory.' }
+      # PowerShell does not follow directory symlinks by default. Also skip file symlinks.
+      foreach ($f in (Get-ChildItem -LiteralPath $item.FullName -Recurse -File -Force)) {
+        if ($inventory.Count -ge $MaxFiles) { Add-Issue 'Inventory' $item.Name 'File limit reached.'; break }
+        if ($f.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+        $relative = [IO.Path]::GetRelativePath($item.FullName,$f.FullName)
+        $null = Add-File $f.FullName "$($item.Name)/$relative"
+      }
+    } else { Inspect-Input $item.FullName $item.Name }
+  }
+  if ($UseBucketCache -and $targets.Count) {
+    try { Get-BucketReports }
+    catch {
+      Add-Issue 'VirusTotal' 'bucket' 'Bucket lookup failed; no local API fallback.'
+      Write-Warning $_.Exception.Message
+    }
+  } elseif (!$SkipVirusTotal -and $targets.Count) {
+    $key = $env:VIRUSTOTAL_API_KEY
+    if ([string]::IsNullOrWhiteSpace($key)) { $key = [Environment]::GetEnvironmentVariable('VIRUSTOTAL_API_KEY','User') }
+    if ([string]::IsNullOrWhiteSpace($key)) {
+      $secret = Read-Host 'VirusTotal API key (hidden; not saved)' -AsSecureString
+      $key = [System.Net.NetworkCredential]::new('', $secret).Password
+      $secret.Dispose()
+    }
+    if ([string]::IsNullOrWhiteSpace($key)) { $state.StopReason='NO_API_KEY' }
+    else { $key = $key.Trim() }
+    $digests = @($targets.Keys | Sort-Object)
+    # First get the main report for every hash, then the optional endpoints.
+    $known = [Collections.Generic.List[string]]::new()
+    foreach ($digest in $digests) {
+      $r = Get-VtReport $digest ''; $results.Add($r)
+      if ($r.status -eq 'OK') { $known.Add($digest) }
+    }
+    $extra = switch ($Mode) {
+      'Standard' { 'behaviour_summary'; 'comments'; 'bundled_files' }
+      'Deep' { 'behaviour_summary'; 'comments'; 'bundled_files'; 'behaviours'; 'dropped_files'; 'contacted_domains'; 'contacted_ips'; 'contacted_urls'; 'execution_parents' }
+    }
+    foreach ($endpoint in $extra) { foreach ($digest in $known) { $results.Add((Get-VtReport $digest $endpoint)) } }
+    if ($state.StopReason) { Add-Issue 'VirusTotal' 'API' $state.StopReason }
+    if ($state.Requests -ge $MaxRequests -and @($results | Where-Object { $_.status -eq 'NOT_CHECKED' }).Count) { Add-Issue 'VirusTotal' 'API' 'Request budget reached; uncached remaining requests skipped.' }
+  }
+} catch {
+  # Do not export exception text: it can contain local paths or signed URLs.
+  Add-Issue 'Research' 'input' 'Input inspection failed or stopped. See the console context and inventory.'
+  Write-Warning 'Inspect the supplied path, URL, file format and expected hash. Partial evidence will be saved.'
+} finally {
+  $key = $null
+  try {
+    $meta = [ordered]@{ schema_version=1; started_utc=$started.ToString('o'); finished_utc=[DateTimeOffset]::UtcNow.ToString('o'); repository=$Repository; expected_sha256=$ExpectedSha256; mode=$Mode; vt_backend=$(if ($UseBucketCache) { 'bucket' } else { 'local' }); bucket_run=$state.BucketRun; bucket_conclusion=$state.BucketConclusion; vt_skipped=[bool]$SkipVirusTotal; vt_requests=$state.Requests; cache_hits=$state.CacheHits; stop_reason=$state.StopReason; max_requests=$MaxRequests; issues=@($issues.ToArray()); attestations=@($attestations.ToArray()); inventory=@($inventory.ToArray()); targets=@(foreach($digest in ($targets.Keys | Sort-Object)){ @{sha256=$digest; names=@($targets[$digest].ToArray())} }); vt_results=@($results.ToArray()) }
+    Save-Json $meta (Join-Path $report 'report.json')
+    Compress-Archive -Path (Join-Path $report '*') -DestinationPath $output -CompressionLevel Optimal
+    Write-Host "`nReport: $output" -ForegroundColor Cyan
+    Write-Host "Files: $($inventory.Count) | Hashes: $($targets.Count) | VT requests: $($state.Requests) | Cache hits: $($state.CacheHits) | Issues: $($issues.Count)"
+  } finally { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue }
+}
+) {
+    throw 'Could not identify the dispatched bucket workflow run.'
+  }
+  $state.BucketRun = "https://github.com/$bucketRepo/actions/runs/$runId"
+  Write-Host $state.BucketRun
+  # A red workflow may still contain useful detection or partial reports.
+  & gh run watch $runId --repo $bucketRepo --interval 10
+  if ($LASTEXITCODE -ne 0) { throw 'Unable to watch bucket workflow run.' }
+  $raw = & gh run view $runId --repo $bucketRepo --json status,conclusion
+  if ($LASTEXITCODE -ne 0) { throw 'Unable to verify bucket workflow status.' }
+  $run = ($raw -join [char]10) | ConvertFrom-Json -AsHashtable
+  if ($run.status -ne 'completed') { throw 'Bucket workflow not completed.' }
+  $state.BucketConclusion = $run.conclusion
+
+  $downloadDir = Join-Path $work 'bucket-results'
+  $null = New-Item -ItemType Directory -Path $downloadDir
+  & gh run download $runId --repo $bucketRepo --name virustotal-results --dir $downloadDir
+  if ($LASTEXITCODE -ne 0) { throw 'Bucket result artifact unavailable.' }
+  $file = Join-Path $downloadDir 'virustotal-results.json'
+  $data = Get-Content -LiteralPath $file -Raw |
+    ConvertFrom-Json -AsHashtable -Depth 100
+  $received = @($data.results | ForEach-Object { $_.sha256 } | Sort-Object)
+  if ($data.source -ne 'public_sha256' -or
+      $received.Count -ne $digests.Count -or
+      ($received -join ',') -cne ($digests -join ',')) {
+    throw 'Bucket result hash set does not match the requested hashes.'
+  }
+  $relative = 'bucket-virustotal-results.json'
+  Save-Json $data (Join-Path $report $relative)
+  $state.Requests = [int]$data.sources.api
+  $state.CacheHits = [int]$data.sources.cache
+  foreach ($entry in $data.results) {
+    $results.Add([ordered]@{
+      sha256=$entry.sha256; endpoint='file-summary'
+      status=$entry.status; source=$entry.source
+      retrieved_at=$entry.checked_at; stats=$entry.stats
+      analysis_date=$entry.analysis_date; report=$relative
+    })
+    if ($entry.status -in @('ERROR','INCOMPLETE','NOT_CHECKED')) {
+      Add-Issue 'VirusTotal' $entry.sha256 $entry.status
+    }
+  }
+}
+
 try {
   foreach ($h in $Hash) { Add-Target $h 'hash-only input' }
   if ($Url) {

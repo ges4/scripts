@@ -1,5 +1,5 @@
-#!/usr/bin/env pwsh
-#requires -Version 7.4
+#!/usr/bin/env powershell
+#requires -Version 2.0
 <#
 .SYNOPSIS
   Updates Firefox-based browser preferences through user.js.
@@ -8,28 +8,67 @@
 .EXAMPLE
   ./set-firefox-preferences.ps1 -ProfilePath 'D:\Browser\Profile'
 #>
-[CmdletBinding(SupportsShouldProcess)]
+[CmdletBinding(SupportsShouldProcess=$true)]
 param(
   [string[]]$ProfilePath,
   [string[]]$SearchRoot,
-  [System.Collections.IDictionary]$Preferences = [ordered]@{
+  [System.Collections.IDictionary]$Preferences = @{
     'dom.webserial.enabled' = $true
   }
 )
 
 $ErrorActionPreference = 'Stop'
-if (!$IsWindows) { throw 'Windows is required.' }
+if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) {
+  throw 'Windows is required.'
+}
 
-$roots = [Collections.Generic.HashSet[string]]::new(
-  [StringComparer]::OrdinalIgnoreCase
-)
-$profiles = [Collections.Generic.HashSet[string]]::new(
-  [StringComparer]::OrdinalIgnoreCase
-)
+$roots = @{}
+$profiles = @{}
+
+# Resolve junctions using Win32 on Vista and later, including Scoop aliases.
+$nativePaths = $false
+try {
+  if (!('FirefoxPreferencePaths' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.Text;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+
+public static class FirefoxPreferencePaths {
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode,
+    SetLastError = true)]
+  private static extern uint GetFinalPathNameByHandle(
+    SafeFileHandle handle, StringBuilder path, uint size, uint flags);
+
+  public static string Resolve(string file) {
+    using (FileStream stream = File.Open(file, FileMode.Open,
+        FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)) {
+      StringBuilder path = new StringBuilder(32768);
+      uint size = GetFinalPathNameByHandle(stream.SafeFileHandle,
+        path, (uint)path.Capacity, 0);
+      if (size == 0 || size >= path.Capacity) return file;
+      string result = path.ToString();
+      if (result.StartsWith(@"\\?\UNC\"))
+        return @"\\" + result.Substring(8);
+      if (result.StartsWith(@"\\?\"))
+        return result.Substring(4);
+      return result;
+    }
+  }
+}
+'@
+  }
+  $nativePaths = $true
+} catch {
+  Write-Verbose "Native path resolution unavailable: $_"
+}
 
 function Add-Root([string]$Path) {
   if ($Path -and (Test-Path -LiteralPath $Path -PathType Container)) {
-    [void]$roots.Add((Get-Item -LiteralPath $Path).FullName)
+    $full = (Get-Item -LiteralPath $Path).FullName
+    $roots[$full] = $true
   }
 }
 
@@ -38,26 +77,84 @@ function Add-Profile([string]$Path) {
     return
   }
   $item = Get-Item -LiteralPath $Path -Force
-  # Resolve aliases in the path, including Scoop persist junctions.
-  $parts = [Collections.Generic.Stack[string]]::new()
-  while ($item) {
-    if ($item.LinkType) {
-      $target = $item.ResolveLinkTarget($true)
-      if ($target) { $item = $target }
+  $prefs = Join-Path $item.FullName 'prefs.js'
+  if (!(Test-Path -LiteralPath $prefs -PathType Leaf)) { return }
+  $resolved = $item.FullName
+  if ($nativePaths) {
+    try {
+      $resolved = [IO.Path]::GetDirectoryName(
+        [FirefoxPreferencePaths]::Resolve($prefs)
+      )
+    } catch { Write-Verbose "Cannot resolve $prefs : $_" }
+  }
+  $profiles[$resolved] = $true
+}
+
+function Get-Directories([string]$Path) {
+  Get-ChildItem -LiteralPath $Path -Force -ErrorAction SilentlyContinue |
+    Where-Object { $_.PSIsContainer }
+}
+
+# Decode JSON strings using only APIs available in .NET 2.0.
+function ConvertFrom-JsonString([string]$Value) {
+  $result = New-Object System.Text.StringBuilder
+  $tokens = [regex]::Matches($Value,
+    '\\(?:u[0-9a-fA-F]{4}|["\\/bfnrt])|[^\\]')
+  foreach ($token in $tokens) {
+    $part = $token.Value
+    if ($part.Length -eq 1) {
+      [void]$result.Append($part)
+      continue
     }
-    if (!$item.Parent) {
-      $resolved = $item.FullName
-      while ($parts.Count) {
-        $resolved = Join-Path $resolved ($parts.Pop())
+    switch ($part.Substring(1, 1)) {
+      'u' {
+        $code = [Convert]::ToInt32($part.Substring(2), 16)
+        [void]$result.Append([char]$code)
       }
-      break
+      'b' { [void]$result.Append([char]8) }
+      'f' { [void]$result.Append([char]12) }
+      'n' { [void]$result.Append([char]10) }
+      'r' { [void]$result.Append([char]13) }
+      't' { [void]$result.Append([char]9) }
+      default { [void]$result.Append($part.Substring(1)) }
     }
-    $parts.Push($item.Name)
-    $item = $item.Parent
   }
-  if (Test-Path -LiteralPath (Join-Path $resolved 'prefs.js') -PathType Leaf) {
-    [void]$profiles.Add($resolved)
+  return $result.ToString()
+}
+
+# Read Scoop's flat root_path and global_path configuration values.
+function Get-ScoopConfigRoots([string]$Path) {
+  $json = [IO.File]::ReadAllText($Path)
+  $quoted = '"(?:\\(?:u[0-9a-fA-F]{4}|["\\/bfnrt])|[^"\\\x00-\x1f])*"'
+  $pattern = '(' + $quoted + ')(?:\s*:\s*(' + $quoted + '))?'
+  foreach ($match in [regex]::Matches($json, $pattern)) {
+    if (!$match.Groups[2].Success) { continue }
+    $key = $match.Groups[1].Value.Trim('"')
+    if ($key -ne 'root_path' -and $key -ne 'global_path') { continue }
+    $value = $match.Groups[2].Value
+    ConvertFrom-JsonString ($value.Substring(1, $value.Length - 2))
   }
+}
+
+function ConvertTo-PreferenceValue($Value) {
+  if ($Value -is [bool]) {
+    return $Value.ToString().ToLowerInvariant()
+  }
+  if ($Value -is [int] -or $Value -is [long]) {
+    return $Value.ToString([Globalization.CultureInfo]::InvariantCulture)
+  }
+  $result = New-Object System.Text.StringBuilder
+  [void]$result.Append('"')
+  foreach ($character in $Value.ToCharArray()) {
+    $code = [int]$character
+    if ($code -eq 34) { [void]$result.Append('\"') }
+    elseif ($code -eq 92) { [void]$result.Append('\\') }
+    elseif ($code -lt 32 -or $code -eq 8232 -or $code -eq 8233) {
+      [void]$result.Append(('\u{0:x4}' -f $code))
+    } else { [void]$result.Append($character) }
+  }
+  [void]$result.Append('"')
+  return $result.ToString()
 }
 
 function Read-ProfileIndex([string]$Path) {
@@ -85,7 +182,7 @@ function Read-ProfileIndex([string]$Path) {
 
 # Discover profile markers, not just known browser names.
 function Search-Profiles([string]$Root) {
-  $pending = [Collections.Generic.Queue[string]]::new()
+  $pending = New-Object System.Collections.Queue
   $pending.Enqueue($Root)
   while ($pending.Count) {
     $directory = $pending.Dequeue()
@@ -98,13 +195,7 @@ function Search-Profiles([string]$Root) {
       try { Read-ProfileIndex $index }
       catch { Write-Warning "Cannot read $index : $_" }
     }
-    $params = @{
-      LiteralPath = $directory
-      Directory = $true
-      Force = $true
-      ErrorAction = 'SilentlyContinue'
-    }
-    foreach ($child in (Get-ChildItem @params)) {
+    foreach ($child in (Get-Directories $directory)) {
       if ($child.Attributes -band [IO.FileAttributes]::ReparsePoint) {
         continue
       }
@@ -135,17 +226,11 @@ if ($ProfilePath) {
   # Unknown forks can advertise their own profiles.ini.
   foreach ($base in @($env:APPDATA, $env:LOCALAPPDATA)) {
     if (!$base) { continue }
-    $params = @{
-      LiteralPath = $base
-      Directory = $true
-      ErrorAction = 'SilentlyContinue'
-    }
-    foreach ($child in (Get-ChildItem @params)) {
+    foreach ($child in (Get-Directories $base)) {
       if (Test-Path -LiteralPath (Join-Path $child.FullName 'profiles.ini')) {
         Add-Root $child.FullName
       }
-      $params.LiteralPath = $child.FullName
-      foreach ($sub in (Get-ChildItem @params)) {
+      foreach ($sub in (Get-Directories $child.FullName)) {
         if (Test-Path -LiteralPath (Join-Path $sub.FullName 'profiles.ini')) {
           Add-Root $sub.FullName
         }
@@ -162,44 +247,37 @@ if ($ProfilePath) {
   $config = Join-Path $configDir 'config.json'
   if (Test-Path -LiteralPath $config) {
     try {
-      $settings = Get-Content -LiteralPath $config -Raw |
-        ConvertFrom-Json
-      $scoopRoots += @($settings.root_path, $settings.global_path)
+      $scoopRoots += @(Get-ScoopConfigRoots $config)
     } catch { Write-Warning "Cannot read Scoop config: $_" }
   }
   foreach ($root in ($scoopRoots | Where-Object { $_ } |
       Select-Object -Unique)) {
     $persist = Join-Path $root 'persist'
     if (Test-Path -LiteralPath $persist) {
-      $params = @{
-        LiteralPath = $persist
-        Directory = $true
-        ErrorAction = 'SilentlyContinue'
-      }
-      foreach ($app in (Get-ChildItem @params)) {
+      foreach ($app in (Get-Directories $persist)) {
         Add-Root $app.FullName
       }
     }
     $apps = Join-Path $root 'apps'
     if (Test-Path -LiteralPath $apps) {
-      $params = @{
-        LiteralPath = $apps
-        Directory = $true
-        ErrorAction = 'SilentlyContinue'
-      }
-      foreach ($app in (Get-ChildItem @params)) {
+      foreach ($app in (Get-Directories $apps)) {
         $current = Join-Path $app.FullName 'current'
         if (!(Test-Path -LiteralPath $current)) { continue }
-        $scan = @{
-          LiteralPath = $current
-          Filter = 'application.ini'
-          File = $true
-          Recurse = $true
-          Depth = 2
-          ErrorAction = 'SilentlyContinue'
+        $folders = @($current)
+        foreach ($child in (Get-Directories $current)) {
+          if ($child.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            continue
+          }
+          $folders += $child.FullName
+          foreach ($sub in (Get-Directories $child.FullName)) {
+            if (!($sub.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+              $folders += $sub.FullName
+            }
+          }
         }
-        foreach ($marker in (Get-ChildItem @scan)) {
-          if (Test-Path (Join-Path $marker.DirectoryName 'xul.dll')) {
+        foreach ($folder in $folders) {
+          if ((Test-Path -LiteralPath (Join-Path $folder 'application.ini')) -and
+              (Test-Path -LiteralPath (Join-Path $folder 'xul.dll'))) {
             Add-Root $current
             break
           }
@@ -247,13 +325,13 @@ if ($ProfilePath) {
     }
   }
   foreach ($root in $SearchRoot) { Add-Root $root }
-  foreach ($root in $roots) {
+  foreach ($root in $roots.Keys) {
     Write-Verbose "Searching $root"
     Search-Profiles $root
   }
 }
 
-$choices = @($profiles | Sort-Object)
+$choices = @($profiles.Keys | Sort-Object)
 if (!$choices.Count) {
   throw 'No initialized profiles found. Specify -ProfilePath or -SearchRoot.'
 }
@@ -294,8 +372,8 @@ $settingsList = foreach ($key in $Preferences.Keys) {
       ($value -lt [int]::MinValue -or $value -gt [int]::MaxValue)) {
     throw "Integer preference out of range: $key"
   }
-  $json = ConvertTo-Json -InputObject $value -Compress
-  [pscustomobject]@{
+  $json = ConvertTo-PreferenceValue $value
+  New-Object PSObject -Property @{
     Key = $key
     Line = ('user_pref("{0}", {1});' -f $key, $json)
   }
@@ -316,10 +394,10 @@ foreach ($profile in $selected) {
   $updated = $original
   foreach ($setting in $settingsList) {
     $escaped = [regex]::Escape($setting.Key)
-    $prefix = '(?m)^[ \t]*user_pref[ \t]*\([ \t]*"' +
+    $prefix = '(?m)^[ \t]*user_pref[ \t]*\([ \t]*"' + `
       $escaped + '"[ \t]*,'
-    $pattern = $prefix +
-      '[ \t]*(?:"(?:\\.|[^"\\\r\n])*"|true|false|-?\d+)' +
+    $pattern = $prefix + `
+      '[ \t]*(?:"(?:\\.|[^"\\\r\n])*"|true|false|-?\d+)' + `
       '[ \t]*\)[ \t]*;[ \t]*(?://[^\r\n]*)?(?:\r?\n|$)'
     if ([regex]::Matches($updated, $prefix).Count -ne
         [regex]::Matches($updated, $pattern).Count) {
@@ -338,17 +416,17 @@ foreach ($profile in $selected) {
   if (!$PSCmdlet.ShouldProcess($file, 'Update browser preferences')) {
     continue
   }
-  if ($exists) {
-    $backup = "$file.$([guid]::NewGuid().ToString('N')).bak"
-    Copy-Item -LiteralPath $file -Destination $backup
-    Write-Host "Backup: $backup"
-  }
   $temp = Join-Path $profile ('.user-' + [guid]::NewGuid() + '.tmp')
   try {
-    [IO.File]::WriteAllText($temp, $updated, [Text.UTF8Encoding]::new(
-      $false
-    ))
-    [IO.File]::Move($temp, $file, $true)
+    $encoding = New-Object System.Text.UTF8Encoding -ArgumentList $false
+    [IO.File]::WriteAllText($temp, $updated, $encoding)
+    if ($exists) {
+      $backup = "$file.$([guid]::NewGuid().ToString('N')).bak"
+      [IO.File]::Replace($temp, $file, $backup)
+      Write-Host "Backup: $backup"
+    } else {
+      [IO.File]::Move($temp, $file)
+    }
   } finally {
     if (Test-Path -LiteralPath $temp) {
       Remove-Item -LiteralPath $temp -Force

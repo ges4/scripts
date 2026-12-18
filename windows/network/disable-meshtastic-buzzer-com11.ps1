@@ -5,7 +5,8 @@
 .DESCRIPTION
   Requires the Meshtastic CLI in PATH. Close other serial clients first.
   The node reboots after saving. Readback is retried for about 30 seconds,
-  plus the time spent connecting. No other preferences are changed.
+  plus the time spent connecting. Reboots again after successful readback.
+  No other preferences are changed.
 .EXAMPLE
   .\disable-meshtastic-buzzer-com11.ps1
 #>
@@ -32,6 +33,11 @@ for ($attempt = 1; $attempt -le 10; $attempt++) {
     '^\s*device\.buzzer_mode:\s*(1|DISABLED)\s*$'
   ))) {
     Write-Host "Verified: buzzer disabled on $port."
+    Write-Host "Rebooting $port..."
+    & $cli.Source --port $port --reboot
+    if ($LASTEXITCODE -ne 0) {
+      throw "Meshtastic reboot failed (exit $LASTEXITCODE)."
+    }
     return
   }
   Write-Host "Readback not confirmed yet ($attempt/10)."

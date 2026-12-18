@@ -8,7 +8,7 @@
   plus the time spent connecting. Reboots again after successful readback.
   No other preferences are changed.
 .EXAMPLE
-  .\disable-meshtastic-buzzer-com11.ps1
+  .\meshtastic-node-configuration.ps1
 #>
 [CmdletBinding()]
 param()
